@@ -1,0 +1,1 @@
+ALTER TABLE `students` ADD `group` text DEFAULT '' NOT NULL;
