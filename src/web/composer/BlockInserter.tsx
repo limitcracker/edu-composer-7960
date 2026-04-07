@@ -22,9 +22,7 @@ interface Props {
   mode: "button" | "slash";
   slashQuery?: string;
   onClose?: () => void;
-  /** Anchor element — popup positions itself relative to this */
   anchorRef?: React.RefObject<HTMLElement | null>;
-  /** Slash mode: register a key handler by key name (called with the key string) */
   onExternalKey?: (handler: (key: string) => void) => void;
 }
 
@@ -41,7 +39,8 @@ export function BlockInserterPopup({
   const listRef = useRef<HTMLDivElement>(null);
   const activeItemRef = useRef<HTMLButtonElement>(null);
   const [activeIdx, setActiveIdx] = useState(0);
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  // fixed position coords (set after measuring anchor)
+  const [style, setStyle] = useState<React.CSSProperties>({ visibility: "hidden" });
 
   const allCombined: AnyPlugin[] = [...allContentPlugins, ...allPlugins];
   const filtered = allCombined.filter(
@@ -59,7 +58,7 @@ export function BlockInserterPopup({
   useEffect(() => { setActiveIdx(0); }, [query]);
   useEffect(() => { setQuery(slashQuery); }, [slashQuery]);
 
-  // Scroll active item into view whenever it changes
+  // Scroll active item into view
   useEffect(() => {
     if (!activeItemRef.current || !listRef.current) return;
     const list = listRef.current;
@@ -68,40 +67,67 @@ export function BlockInserterPopup({
     const listBottom = listTop + list.clientHeight;
     const itemTop = item.offsetTop;
     const itemBottom = itemTop + item.offsetHeight;
-    if (itemTop < listTop) {
-      list.scrollTop = itemTop - 4;
-    } else if (itemBottom > listBottom) {
-      list.scrollTop = itemBottom - list.clientHeight + 4;
-    }
+    if (itemTop < listTop) list.scrollTop = itemTop - 4;
+    else if (itemBottom > listBottom) list.scrollTop = itemBottom - list.clientHeight + 4;
   }, [activeIdx]);
 
-  // Request window focus so the iframe receives keyboard events in the platform
-  useEffect(() => { window.focus(); }, []);
-
-  // Button mode: auto-focus search input using native autoFocus attr (most reliable)
-  // Slash mode: don't steal focus — slash input stays focused, keys are forwarded
-
-  // Calculate fixed position from anchor
+  // Position popup relative to anchor using fixed coords
   useEffect(() => {
-    if (!anchorRef?.current) { setPos(null); return; }
-    const rect = anchorRef.current.getBoundingClientRect();
-    const popupH = 360;
-    const popupW = 280;
-    // Prefer above, fallback below
-    const spaceAbove = rect.top;
-    const spaceBelow = window.innerHeight - rect.bottom;
-    let top: number;
-    if (spaceAbove >= popupH + 8 || spaceAbove > spaceBelow) {
-      top = Math.max(8, rect.top - popupH - 8);
-    } else {
-      top = rect.bottom + 8;
+    if (!anchorRef?.current) {
+      setStyle({ visibility: "hidden" });
+      return;
     }
-    const left = Math.min(
-      Math.max(8, rect.left),
-      window.innerWidth - popupW - 8
-    );
-    setPos({ top, left });
+
+    function reposition() {
+      const el = anchorRef!.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const W = 280;
+      const GAP = 6;
+      const spaceAbove = rect.top - GAP;
+      const spaceBelow = window.innerHeight - rect.bottom - GAP;
+      const left = Math.min(Math.max(GAP, rect.left), window.innerWidth - W - GAP);
+
+      if (spaceAbove >= spaceBelow || spaceBelow < 180) {
+        // Open upward
+        const maxH = Math.min(360, Math.max(100, spaceAbove));
+        setStyle({
+          position: "fixed",
+          bottom: window.innerHeight - rect.top + GAP,
+          left,
+          width: W,
+          maxHeight: maxH,
+          zIndex: 9999,
+        });
+      } else {
+        // Open downward
+        const maxH = Math.min(360, spaceBelow);
+        setStyle({
+          position: "fixed",
+          top: rect.bottom + GAP,
+          left,
+          width: W,
+          maxHeight: maxH,
+          zIndex: 9999,
+        });
+      }
+    }
+
+    reposition();
+
+    // Re-calc on scroll / resize
+    const scrollParent = anchorRef.current?.closest?.(".overflow-y-auto") as Element | null;
+    scrollParent?.addEventListener("scroll", reposition, { passive: true });
+    window.addEventListener("resize", reposition, { passive: true });
+    return () => {
+      scrollParent?.removeEventListener("scroll", reposition);
+      window.removeEventListener("resize", reposition);
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [anchorRef]);
+
+  // Request window focus
+  useEffect(() => { try { window.focus(); } catch { /* ignore */ } }, []);
 
   const handleKey = useCallback(
     (key: string) => {
@@ -123,7 +149,7 @@ export function BlockInserterPopup({
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
-      if (["ArrowDown","ArrowUp","Enter","Escape"].includes(e.key)) {
+      if (["ArrowDown", "ArrowUp", "Enter", "Escape"].includes(e.key)) {
         e.preventDefault();
         handleKey(e.key);
       }
@@ -131,7 +157,6 @@ export function BlockInserterPopup({
     [handleKey]
   );
 
-  // Register key handler for slash mode
   useEffect(() => {
     onExternalKey?.(handleKey);
   }, [handleKey, onExternalKey]);
@@ -139,21 +164,16 @@ export function BlockInserterPopup({
   const popup = (
     <div
       className="bg-white rounded-xl shadow-2xl border border-gray-200 overflow-hidden flex flex-col"
-      style={
-        pos
-          ? { position: "fixed", top: pos.top, left: pos.left, width: 280, maxHeight: 360, zIndex: 9999 }
-          : { width: 280, maxHeight: 360 }
-      }
+      style={style}
       onKeyDown={mode === "button" ? handleKeyDown : undefined}
     >
-      {/* Search — only shown in button mode */}
+      {/* Search — button mode only */}
       {mode === "button" && (
-        <div className="flex items-center gap-2 px-3 py-2.5 border-b border-gray-100">
+        <div className="flex items-center gap-2 px-3 py-2.5 border-b border-gray-100 flex-shrink-0">
           <svg className="w-4 h-4 text-gray-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-4.35-4.35M17 11A6 6 0 1 1 5 11a6 6 0 0 1 12 0z" />
           </svg>
           <input
-            // eslint-disable-next-line jsx-a11y/no-autofocus
             autoFocus
             ref={inputRef}
             className="flex-1 text-sm outline-none placeholder-gray-400 bg-transparent"
@@ -172,11 +192,9 @@ export function BlockInserterPopup({
         </div>
       )}
 
-      {/* In slash mode show query as header */}
+      {/* Slash mode query header */}
       {mode === "slash" && query && (
-        <div className="px-3 py-2 border-b border-gray-100 text-xs text-gray-400">
-          /{query}
-        </div>
+        <div className="px-3 py-1.5 border-b border-gray-100 text-xs text-gray-400 flex-shrink-0">/{query}</div>
       )}
 
       {/* List */}
@@ -229,13 +247,13 @@ export function BlockInserterPopup({
         )}
       </div>
 
-      <div className="px-3 py-2 border-t border-gray-100 flex items-center gap-3 text-[10px] text-gray-400">
+      <div className="px-3 py-2 border-t border-gray-100 flex items-center gap-3 text-[10px] text-gray-400 flex-shrink-0">
         <span>↑↓ navigate</span>
         <span>↵ insert</span>
         <button
           onMouseDown={(e) => { e.preventDefault(); onClose?.(); }}
           className="ml-auto text-gray-300 hover:text-gray-500 transition-colors"
-          title="Close (Esc)"
+          title="Close"
         >
           <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" />
@@ -245,7 +263,7 @@ export function BlockInserterPopup({
     </div>
   );
 
-  // Render via portal into document.body so it's never clipped by overflow:hidden parents
-  if (pos) return createPortal(popup, document.body);
-  return popup;
+  // Only portal when we have real coordinates
+  if (style.position === "fixed") return createPortal(popup, document.body);
+  return null; // hidden until positioned
 }

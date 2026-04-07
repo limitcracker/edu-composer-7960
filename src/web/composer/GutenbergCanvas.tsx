@@ -491,7 +491,7 @@ export function GutenbergCanvas() {
         className="flex-1 overflow-y-auto bg-gray-50"
         onClick={() => selectBlock(null)}
       >
-        <div className="max-w-2xl mx-auto px-6 py-8">
+        <div className="max-w-2xl mx-auto px-6 py-8 pb-48">
           {isEmpty ? (
             <EmptyState onInsert={(type) => addBlockAt(type, 0)} />
           ) : (

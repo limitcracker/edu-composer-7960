@@ -27,7 +27,14 @@ export function ConfigPanel({ block }: Props) {
       <div className="flex flex-col h-full">
         <div className="px-5 py-4 border-b border-gray-100">
           <h2 className="text-xs font-bold text-gray-400 uppercase tracking-widest">Content Block</h2>
-          <p className="text-sm font-semibold text-gray-800 mt-0.5">{plugin.label}</p>
+          <div className="flex items-center justify-between mt-0.5">
+            <p className="text-sm font-semibold text-gray-800">{plugin.label}</p>
+            <GenerateButton
+              blockType={block.type}
+              existingConfig={block.config}
+              onGenerated={(cfg) => updateConfig(block.id, cfg)}
+            />
+          </div>
         </div>
         <div className="flex-1 overflow-y-auto px-5 py-4">
           <plugin.Editor

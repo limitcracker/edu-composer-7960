@@ -167,7 +167,9 @@ function AllAtOncePlayer({ onBack }: Props) {
   const [finished, setFinished] = useState(false);
 
   const activityBlocks = blocks.filter((b) => b.kind === "activity") as ActivityBlock[];
-  const allDone = activityBlocks.every((b) => submitted[b.id] !== undefined);
+  const doneCount = activityBlocks.filter((b) => submitted[b.id] !== undefined).length;
+  const allDone = doneCount === activityBlocks.length;
+  const progressPct = activityBlocks.length > 0 ? (doneCount / activityBlocks.length) * 100 : 100;
 
   function handleComplete(blockId: string, score: number | null) {
     setSubmitted((prev) => ({ ...prev, [blockId]: { score } }));
@@ -188,6 +190,24 @@ function AllAtOncePlayer({ onBack }: Props) {
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col">
       <TopBar title={lesson.title} total={blocks.length} onBack={onBack} />
+
+      {/* Sticky progress bar */}
+      {activityBlocks.length > 0 && (
+        <div className="sticky top-0 z-20 bg-white border-b border-gray-100 shadow-sm">
+          <div className="max-w-xl mx-auto px-6 py-2.5 flex items-center gap-4">
+            <div className="flex-1 h-2 bg-gray-100 rounded-full overflow-hidden">
+              <div
+                className="h-2 bg-blue-500 rounded-full transition-all duration-500"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+            <span className="text-xs font-semibold text-gray-500 whitespace-nowrap tabular-nums">
+              {doneCount} / {activityBlocks.length} answered
+            </span>
+          </div>
+        </div>
+      )}
+
       <main className="flex-1 px-6 py-10">
         <div className="max-w-xl mx-auto space-y-6">
           {blocks.map((block) => {
