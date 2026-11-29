@@ -78,19 +78,24 @@ function cooldownReadyAt(info: CooldownInfo): number {
   return info.loweredAt + cooldownMs(info.raiseCount);
 }
 
-// A cooldown that ended holds nobody back, so drop it. An entry that has not
-// ended is never dropped: that would skip a wait the student still owes and
-// reset their backoff. When every kept entry is still running, a new dismissal
-// is not recorded instead of evicting one.
-function pruneEndedCooldowns(
+// An ended cooldown no longer holds its student back, but it still holds the
+// raise count that decides their next wait (15s, 30s, 60s, …), so keep it while
+// the map has room. At the bound, drop the oldest ended entries to make room.
+// An entry that has not ended is never dropped: that would skip a wait the
+// student still owes. When every entry is still running, a new dismissal is not
+// recorded instead.
+function makeRoomForCooldown(
   cooldowns: Map<string, CooldownInfo>,
   now: number,
 ): Map<string, CooldownInfo> {
-  const running = new Map<string, CooldownInfo>();
-  for (const [studentId, info] of cooldowns) {
-    if (now < cooldownReadyAt(info)) running.set(studentId, info);
+  const kept = new Map(cooldowns);
+  if (kept.size < MAX_COOLDOWNS) return kept;
+  const oldestEndedFirst = [...kept].sort((a, b) => cooldownReadyAt(a[1]) - cooldownReadyAt(b[1]));
+  for (const [studentId, info] of oldestEndedFirst) {
+    if (kept.size < MAX_COOLDOWNS) break;
+    if (now >= cooldownReadyAt(info)) kept.delete(studentId);
   }
-  return running;
+  return kept;
 }
 
 export class RoomDO extends DurableObject {
@@ -255,7 +260,7 @@ export class RoomDO extends DurableObject {
       const prev = this.cooldowns.get(studentId);
       const newCount = (prev?.raiseCount ?? 0) + 1;
       // Record dismissal — next raise will be subject to cooldown
-      const cooldowns = pruneEndedCooldowns(this.cooldowns, now);
+      const cooldowns = makeRoomForCooldown(this.cooldowns, now);
       if (cooldowns.size < MAX_COOLDOWNS || cooldowns.has(studentId)) {
         cooldowns.set(studentId, { raiseCount: newCount, loweredAt: now });
       }
