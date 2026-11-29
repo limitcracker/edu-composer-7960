@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { useRoomSocket, type StudentWsInfo, type HandEntry } from "../lib/useRoomSocket";
 import type { RoomStudent } from "../lib/roomTypes";
 import type { Lesson } from "../lib/types";
@@ -28,6 +28,7 @@ export function RoomDashboard({ roomId, pin, teacherToken, lesson, onClose, onPu
   const [students, setStudents] = useState<RoomStudent[]>([]);
   const [connected, setConnected] = useState(false);
   const [closing, setClosing] = useState(false);
+  const [closeError, setCloseError] = useState("");
   const [hands, setHands] = useState<HandEntry[]>([]);
   const [showMock, setShowMock] = useState(false);
   // Track last activity time per student (WS update or join) for the active indicator
@@ -115,9 +116,17 @@ export function RoomDashboard({ roomId, pin, teacherToken, lesson, onClose, onPu
 
   async function handleCloseRoom() {
     setClosing(true);
+    setCloseError("");
     try {
       await api.closeRoom(roomId, teacherToken);
-    } catch {
+    } catch (err) {
+      // The room is still open, so say why the close failed and let the teacher
+      // try again instead of leaving the button doing nothing.
+      setCloseError(
+        err instanceof ApiError && err.status >= 400 && err.status < 500
+          ? "This browser is no longer authorised to close the room."
+          : "Could not close the room. Check the connection and try again."
+      );
       setClosing(false);
       return;
     }
@@ -231,6 +240,12 @@ export function RoomDashboard({ roomId, pin, teacherToken, lesson, onClose, onPu
             </div>
           )}
         </div>
+
+        {closeError && (
+          <div className="px-6 py-3 bg-red-50 border-t border-red-200 flex-shrink-0">
+            <p className="text-sm text-red-700">{closeError}</p>
+          </div>
+        )}
 
         {/* Footer */}
         <div className="px-6 pb-5 pt-4 border-t border-gray-100 flex gap-3 flex-shrink-0">

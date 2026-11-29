@@ -157,6 +157,7 @@ export class RoomDO extends DurableObject {
   webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
     try {
       const msg = JSON.parse(typeof message === "string" ? message : "") as ClientMsg;
+      const meta = this.conns.get(ws);
 
       if (msg.type === "ping") {
         ws.send(JSON.stringify({ type: "pong" } satisfies ServerMsg));
@@ -165,6 +166,9 @@ export class RoomDO extends DurableObject {
 
       // Student raises hand
       if (msg.type === "raise_hand") {
+        // The hand belongs to the identity the socket connected with, so a
+        // student cannot raise a hand for another student.
+        if (meta?.role === "student" && meta.studentId) msg.studentId = meta.studentId;
         const now = Date.now();
         const info = this.cooldowns.get(msg.studentId);
 
@@ -188,19 +192,23 @@ export class RoomDO extends DurableObject {
         return;
       }
 
-      // Teacher lowers a student's hand
+      // Lower a hand: a student may lower only its own, a teacher may lower any.
       if (msg.type === "lower_hand") {
+        // Dismissing another student also starts their cooldown, so it is a
+        // teacher action. A student's own request is bound to its connection.
+        const targetId = meta?.role === "teacher" ? msg.studentId : meta?.studentId;
+        if (!targetId) return;
         const now = Date.now();
-        const prev = this.cooldowns.get(msg.studentId);
+        const prev = this.cooldowns.get(targetId);
         const newCount = (prev?.raiseCount ?? 0) + 1;
         // Record dismissal — next raise will be subject to cooldown
-        this.cooldowns.set(msg.studentId, { raiseCount: newCount, loweredAt: now });
+        this.cooldowns.set(targetId, { raiseCount: newCount, loweredAt: now });
 
-        this.hands = this.hands.filter((h) => h.studentId !== msg.studentId);
+        this.hands = this.hands.filter((h) => h.studentId !== targetId);
         // Tell student: hand lowered + how long until they can raise again
         const readyAt = now + cooldownMs(newCount);
-        this.sendToStudent(msg.studentId, JSON.stringify({ type: "hand_lowered" } satisfies ServerMsg));
-        this.sendToStudent(msg.studentId, JSON.stringify({ type: "hand_cooldown", readyAt, raiseCount: newCount } satisfies ServerMsg));
+        this.sendToStudent(targetId, JSON.stringify({ type: "hand_lowered" } satisfies ServerMsg));
+        this.sendToStudent(targetId, JSON.stringify({ type: "hand_cooldown", readyAt, raiseCount: newCount } satisfies ServerMsg));
         this.broadcast(JSON.stringify({ type: "hands_update", hands: this.hands } satisfies ServerMsg), "teacher");
         return;
       }

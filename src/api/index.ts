@@ -129,6 +129,10 @@ async function broadcastStudentUpdate(env: Env, roomId: string, student: unknown
 app.get("/ws/:roomId", async (c) => {
   const { roomId } = c.req.param();
   const role = c.req.query("role") ?? "student";
+  // Refuse any role these two names do not cover, so the role authorised below
+  // is exactly the role the RoomDO registers. A value such as "teacher&x"
+  // decodes here but would be read as a teacher downstream.
+  if (role !== "teacher" && role !== "student") return c.json({ error: "Unknown role" }, 400);
   const studentId = c.req.query("studentId") ?? "";
   // A browser cannot set headers on a WebSocket, so the teacher passes the token
   // in the query string.
@@ -137,7 +141,9 @@ app.get("/ws/:roomId", async (c) => {
     if (auth !== "ok") return authFailure(c, auth);
   }
   const stub = getRoomDO(c.env, roomId);
-  const url = `https://do/ws?role=${role}&studentId=${encodeURIComponent(studentId)}`;
+  const url = new URL("https://do/ws");
+  url.searchParams.set("role", role);
+  url.searchParams.set("studentId", studentId);
   return stub.fetch(new Request(url, { headers: c.req.raw.headers }));
 });
 
@@ -198,7 +204,15 @@ app.patch("/rooms/:id", async (c) => {
 app.delete("/rooms/:id", async (c) => {
   const { id } = c.req.param();
   const auth = await checkRoomTeacher(c.env, id, bearerToken(c.req.header("Authorization")));
-  if (auth !== "ok") return authFailure(c, auth);
+  if (auth !== "ok") {
+    if (auth === "unavailable") return authFailure(c, auth);
+    // A room with no stored credential can never be controlled by anyone, so
+    // closing it removes an orphan left by a room published before tokens
+    // existed instead of taking a room from its owner.
+    const ownerConfigured = await roomHasOwner(c.env, id);
+    if (ownerConfigured === null) return authFailure(c, "unavailable");
+    if (ownerConfigured) return authFailure(c, auth);
+  }
   await db(c).update(rooms).set({ isActive: false }).where(eq(rooms.id, id));
   try {
     const stub = getRoomDO(c.env, id);

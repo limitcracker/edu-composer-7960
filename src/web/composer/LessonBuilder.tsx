@@ -5,21 +5,9 @@ import { PublishModal } from "../room/PublishModal";
 import { RoomDashboard } from "../room/RoomDashboard";
 import { AISettingsModal } from "./AISettingsModal";
 import { exportLesson, openFilePicker, parseImport } from "../lib/lessonIO";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
+import { clearRoomFromStorage, discardLegacyRoom, loadRoomFromStorage, saveRoomToStorage } from "../lib/roomStorage";
 
-const ROOM_STORAGE_KEY = "ec_active_room";
-
-interface StoredRoom { id: string; pin: string; teacherToken: string; }
-
-function saveRoomToStorage(id: string, pin: string, teacherToken: string) {
-  try { localStorage.setItem(ROOM_STORAGE_KEY, JSON.stringify({ id, pin, teacherToken })); } catch {}
-}
-function clearRoomFromStorage() {
-  try { localStorage.removeItem(ROOM_STORAGE_KEY); } catch {}
-}
-function loadRoomFromStorage(): StoredRoom | null {
-  try { return JSON.parse(localStorage.getItem(ROOM_STORAGE_KEY) ?? "null"); } catch { return null; }
-}
 
 interface Props {
   onPreview: () => void;
@@ -44,24 +32,34 @@ export function LessonBuilder({ onPreview, onBack }: Props) {
     const stored = loadRoomFromStorage();
     if (!stored) return;
     if (!stored.teacherToken) {
-      // A room saved before room tokens existed cannot be authorised again, so
-      // it is dropped instead of restored, and the teacher starts a new one.
-      clearRoomFromStorage();
-      setNotice("The room saved in this browser was published before this update, so it cannot be controlled. Publish again to get a room you can manage.");
+      // The home page discards such a room on mount, so this covers a builder
+      // opened without that effect having run.
+      void discardLegacyRoom(stored).then(setNotice);
       return;
     }
     // Verify it still exists on the server before restoring
-    api.getRoom(stored.id, stored.teacherToken)
+    const token = stored.teacherToken;
+    api.getRoom(stored.id, token)
       .then((r) => {
         if (r.isActive) {
           setRoomId(stored.id);
           setRoomPin(stored.pin);
-          setRoomToken(stored.teacherToken);
+          setRoomToken(token);
         } else {
           clearRoomFromStorage();
         }
       })
-      .catch(() => clearRoomFromStorage());
+      .catch((err) => {
+        // A failed lookup says nothing about the token, so the saved room stays
+        // and can be restored when the server answers again. Only a definite
+        // rejection or a missing room means the credential is no longer usable.
+        if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+          clearRoomFromStorage();
+          setNotice("The saved room is no longer available. Publish again to get a room you can manage.");
+        } else {
+          setNotice("Could not reach the room service. The saved room is kept and will load when the connection returns.");
+        }
+      });
   }, []);
 
   function handlePublished(id: string, pin: string, teacherToken?: string) {
