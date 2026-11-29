@@ -9,6 +9,7 @@ export type ServerMsg =
   | { type: "welcome"; role: "teacher" | "student" }
   | { type: "hands_update"; hands: HandEntry[] }
   | { type: "hand_lowered" }
+  | { type: "hand_rejected"; reason: "full" | "invalid" } // this raise was not accepted
   | { type: "hand_cooldown"; readyAt: number; raiseCount: number } // student must wait
   | { type: "pong" };
 
@@ -49,18 +50,36 @@ interface CooldownInfo {
 interface PersistedState {
   hands: HandEntry[];
   cooldowns: Record<string, CooldownInfo>;
+  // Set once the teacher closes the room, so a late frame cannot rebuild the queue
+  closed?: boolean;
 }
 
 const STATE_KEY = "room-state";
+
+// One room state is stored as a single value with a fixed size limit, so bound
+// every part a client can grow. Worst case stays well below the limit.
+const MAX_STUDENT_ID_LEN = 64;
+const MAX_NAME_LEN = 60;
+const MAX_HANDS = 200;
+const MAX_COOLDOWNS = 400;
 
 // Cooldown: 15s * 2^(raiseCount - 1)  — 15s, 30s, 60s, 120s, …
 function cooldownMs(raiseCount: number): number {
   return 15_000 * Math.pow(2, raiseCount - 1);
 }
 
+// Keep the most recently dismissed students; older cooldowns are the ones a
+// class no longer waits on.
+function boundCooldowns(cooldowns: Map<string, CooldownInfo>): Map<string, CooldownInfo> {
+  if (cooldowns.size <= MAX_COOLDOWNS) return cooldowns;
+  const newest = [...cooldowns].sort((a, b) => b[1].loweredAt - a[1].loweredAt);
+  return new Map(newest.slice(0, MAX_COOLDOWNS));
+}
+
 export class RoomDO extends DurableObject {
   private hands: HandEntry[] = [];
   private cooldowns = new Map<string, CooldownInfo>(); // keyed by studentId
+  private closed = false;
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
@@ -71,6 +90,7 @@ export class RoomDO extends DurableObject {
       if (!saved) return;
       this.hands = saved.hands ?? [];
       this.cooldowns = new Map(Object.entries(saved.cooldowns ?? {}));
+      this.closed = saved.closed ?? false;
     });
   }
 
@@ -91,6 +111,12 @@ export class RoomDO extends DurableObject {
       server.serializeAttachment({ role, studentId } satisfies ConnAttachment);
 
       server.send(JSON.stringify({ type: "welcome", role } satisfies ServerMsg));
+      // A late connection must learn the room ended, or it waits for a session
+      // that will not come back after a reconnect
+      if (this.closed) {
+        server.send(JSON.stringify({ type: "room_closed" } satisfies ServerMsg));
+        return new Response(null, { status: 101, webSocket: client });
+      }
       // Send current hands state immediately to new teacher connections
       if (role === "teacher") {
         server.send(JSON.stringify({ type: "hands_update", hands: this.hands } satisfies ServerMsg));
@@ -109,6 +135,15 @@ export class RoomDO extends DurableObject {
     // ── Close room ───────────────────────────────────────────────────────────
     if (url.pathname === "/close" && request.method === "POST") {
       this.broadcast(JSON.stringify({ type: "room_closed" } satisfies ServerMsg), null);
+      // The session is over: drop the queue and cooldowns and keep only the
+      // marker, so the stored value stays small and no late frame restores it.
+      this.closed = true;
+      this.hands = [];
+      this.cooldowns = new Map();
+      if (!(await this.save(this.hands, this.cooldowns))) {
+        // The queue is still stored for this room, so do not report success
+        return new Response("Room closed, but its stored state could not be cleared", { status: 500 });
+      }
       return new Response("ok");
     }
 
@@ -133,7 +168,10 @@ export class RoomDO extends DurableObject {
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
     let msg: ClientMsg;
     try {
-      msg = JSON.parse(typeof message === "string" ? message : "") as ClientMsg;
+      // `null`, a number or a string all parse, so check the shape before use
+      const parsed: unknown = JSON.parse(typeof message === "string" ? message : "");
+      if (!parsed || typeof parsed !== "object") return; // malformed frame
+      msg = parsed as ClientMsg;
     } catch {
       return; // malformed frame
     }
@@ -143,10 +181,23 @@ export class RoomDO extends DurableObject {
       return;
     }
 
+    // A closed room keeps no queue, so a late frame must not rebuild one. The
+    // sender still hears that the room ended, so its optimistic hand clears.
+    if (this.closed) {
+      try { ws.send(JSON.stringify({ type: "room_closed" } satisfies ServerMsg)); }
+      catch { /* socket already gone */ }
+      return;
+    }
+
     // Student raises hand
     if (msg.type === "raise_hand") {
+      const studentId = typeof msg.studentId === "string" ? msg.studentId : "";
+      if (!studentId || studentId.length > MAX_STUDENT_ID_LEN) {
+        this.rejectHand(ws, "invalid");
+        return;
+      }
       const now = Date.now();
-      const info = this.cooldowns.get(msg.studentId);
+      const info = this.cooldowns.get(studentId);
 
       // Check if still in cooldown from previous raise
       if (info) {
@@ -159,11 +210,19 @@ export class RoomDO extends DurableObject {
       }
 
       // Accept the raise — deduplicate
-      if (!this.hands.some((h) => h.studentId === msg.studentId)) {
-        const hands = [...this.hands, { studentId: msg.studentId, name: msg.name, raisedAt: now }]
+      if (!this.hands.some((h) => h.studentId === studentId)) {
+        if (this.hands.length >= MAX_HANDS) {
+          this.rejectHand(ws, "full");
+          return;
+        }
+        const name = (typeof msg.name === "string" ? msg.name : "").slice(0, MAX_NAME_LEN);
+        const hands = [...this.hands, { studentId, name, raisedAt: now }]
           .sort((a, b) => a.raisedAt - b.raisedAt);
         // Store first, so a failed write leaves memory equal to storage
-        if (!(await this.save(hands, this.cooldowns))) return;
+        if (!(await this.save(hands, this.cooldowns))) {
+          this.rejectHand(ws, "full");
+          return;
+        }
         this.hands = hands;
       }
       this.broadcast(JSON.stringify({ type: "hands_update", hands: this.hands } satisfies ServerMsg), "teacher");
@@ -172,25 +231,41 @@ export class RoomDO extends DurableObject {
 
     // Teacher lowers a student's hand
     if (msg.type === "lower_hand") {
-      const now = Date.now();
-      const prev = this.cooldowns.get(msg.studentId);
-      const newCount = (prev?.raiseCount ?? 0) + 1;
-      const cooldowns = new Map(this.cooldowns);
-      // Record dismissal — next raise will be subject to cooldown
-      cooldowns.set(msg.studentId, { raiseCount: newCount, loweredAt: now });
+      const studentId = typeof msg.studentId === "string" ? msg.studentId : "";
+      if (!studentId || studentId.length > MAX_STUDENT_ID_LEN) return;
 
-      const hands = this.hands.filter((h) => h.studentId !== msg.studentId);
-      if (!(await this.save(hands, cooldowns))) return;
+      const now = Date.now();
+      const prev = this.cooldowns.get(studentId);
+      const newCount = (prev?.raiseCount ?? 0) + 1;
+      // Record dismissal — next raise will be subject to cooldown
+      const cooldowns = boundCooldowns(
+        new Map(this.cooldowns).set(studentId, { raiseCount: newCount, loweredAt: now }),
+      );
+
+      const hands = this.hands.filter((h) => h.studentId !== studentId);
+      if (!(await this.save(hands, cooldowns))) {
+        // The queue is unchanged: send it back so the teacher's optimistic
+        // dismissal does not stay on screen.
+        this.broadcast(JSON.stringify({ type: "hands_update", hands: this.hands } satisfies ServerMsg), "teacher");
+        return;
+      }
       this.hands = hands;
       this.cooldowns = cooldowns;
 
       // Tell student: hand lowered + how long until they can raise again
       const readyAt = now + cooldownMs(newCount);
-      this.sendToStudent(msg.studentId, JSON.stringify({ type: "hand_lowered" } satisfies ServerMsg));
-      this.sendToStudent(msg.studentId, JSON.stringify({ type: "hand_cooldown", readyAt, raiseCount: newCount } satisfies ServerMsg));
+      this.sendToStudent(studentId, JSON.stringify({ type: "hand_lowered" } satisfies ServerMsg));
+      this.sendToStudent(studentId, JSON.stringify({ type: "hand_cooldown", readyAt, raiseCount: newCount } satisfies ServerMsg));
       this.broadcast(JSON.stringify({ type: "hands_update", hands: this.hands } satisfies ServerMsg), "teacher");
       return;
     }
+  }
+
+  // Tells the student their raise was not accepted, so the optimistic hand on
+  // screen does not outlive the request.
+  private rejectHand(ws: WebSocket, reason: "full" | "invalid") {
+    try { ws.send(JSON.stringify({ type: "hand_rejected", reason } satisfies ServerMsg)); }
+    catch { /* socket already gone */ }
   }
 
   // False when the write fails: the caller then leaves memory as stored, and no
@@ -200,6 +275,7 @@ export class RoomDO extends DurableObject {
       await this.ctx.storage.put(STATE_KEY, {
         hands,
         cooldowns: Object.fromEntries(cooldowns),
+        closed: this.closed,
       } satisfies PersistedState);
       return true;
     } catch (error) {
