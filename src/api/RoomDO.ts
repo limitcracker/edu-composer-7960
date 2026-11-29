@@ -34,8 +34,8 @@ interface StudentInfo {
   active: boolean;
 }
 
-interface ConnMeta {
-  ws: WebSocket;
+// Stored on the socket itself, so it survives hibernation with the socket
+interface ConnAttachment {
   role: "teacher" | "student";
   studentId?: string;
 }
@@ -45,15 +45,34 @@ interface CooldownInfo {
   loweredAt: number;   // timestamp when teacher last dismissed them
 }
 
+// Hibernation discards the instance, so the hand queue and cooldowns live here
+interface PersistedState {
+  hands: HandEntry[];
+  cooldowns: Record<string, CooldownInfo>;
+}
+
+const STATE_KEY = "room-state";
+
 // Cooldown: 15s * 2^(raiseCount - 1)  — 15s, 30s, 60s, 120s, …
 function cooldownMs(raiseCount: number): number {
   return 15_000 * Math.pow(2, raiseCount - 1);
 }
 
 export class RoomDO extends DurableObject {
-  private conns = new Map<WebSocket, ConnMeta>();
   private hands: HandEntry[] = [];
   private cooldowns = new Map<string, CooldownInfo>(); // keyed by studentId
+
+  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
+    super(ctx, env);
+    // Block the first event until the stored queue is back, so a wake does not
+    // answer a teacher with an empty hand list.
+    ctx.blockConcurrencyWhile(async () => {
+      const saved = await ctx.storage.get<PersistedState>(STATE_KEY);
+      if (!saved) return;
+      this.hands = saved.hands ?? [];
+      this.cooldowns = new Map(Object.entries(saved.cooldowns ?? {}));
+    });
+  }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -65,11 +84,11 @@ export class RoomDO extends DurableObject {
       }
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
-      this.ctx.acceptWebSocket(server);
 
       const role = (url.searchParams.get("role") ?? "student") as "teacher" | "student";
       const studentId = url.searchParams.get("studentId") ?? undefined;
-      this.conns.set(server, { ws: server, role, studentId });
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment({ role, studentId } satisfies ConnAttachment);
 
       server.send(JSON.stringify({ type: "welcome", role } satisfies ServerMsg));
       // Send current hands state immediately to new teacher connections
@@ -102,87 +121,114 @@ export class RoomDO extends DurableObject {
 
     // ── Stats ────────────────────────────────────────────────────────────────
     if (url.pathname === "/stats") {
-      const teachers = [...this.conns.values()].filter((c) => c.role === "teacher").length;
-      const students = [...this.conns.values()].filter((c) => c.role === "student").length;
+      const conns = this.peers().map((p) => p.meta);
+      const teachers = conns.filter((c) => c.role === "teacher").length;
+      const students = conns.filter((c) => c.role === "student").length;
       return Response.json({ teachers, students });
     }
 
     return new Response("Not found", { status: 404 });
   }
 
-  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+    let msg: ClientMsg;
     try {
-      const msg = JSON.parse(typeof message === "string" ? message : "") as ClientMsg;
+      msg = JSON.parse(typeof message === "string" ? message : "") as ClientMsg;
+    } catch {
+      return; // malformed frame
+    }
 
-      if (msg.type === "ping") {
-        ws.send(JSON.stringify({ type: "pong" } satisfies ServerMsg));
-        return;
-      }
+    if (msg.type === "ping") {
+      ws.send(JSON.stringify({ type: "pong" } satisfies ServerMsg));
+      return;
+    }
 
-      // Student raises hand
-      if (msg.type === "raise_hand") {
-        const now = Date.now();
-        const info = this.cooldowns.get(msg.studentId);
+    // Student raises hand
+    if (msg.type === "raise_hand") {
+      const now = Date.now();
+      const info = this.cooldowns.get(msg.studentId);
 
-        // Check if still in cooldown from previous raise
-        if (info) {
-          const cd = cooldownMs(info.raiseCount);
-          const readyAt = info.loweredAt + cd;
-          if (now < readyAt) {
-            // Still cooling — bounce back with readyAt so client can show countdown
-            ws.send(JSON.stringify({ type: "hand_cooldown", readyAt, raiseCount: info.raiseCount } satisfies ServerMsg));
-            return;
-          }
+      // Check if still in cooldown from previous raise
+      if (info) {
+        const readyAt = info.loweredAt + cooldownMs(info.raiseCount);
+        if (now < readyAt) {
+          // Still cooling — bounce back with readyAt so client can show countdown
+          ws.send(JSON.stringify({ type: "hand_cooldown", readyAt, raiseCount: info.raiseCount } satisfies ServerMsg));
+          return;
         }
-
-        // Accept the raise — deduplicate
-        if (!this.hands.find((h) => h.studentId === msg.studentId)) {
-          this.hands.push({ studentId: msg.studentId, name: msg.name, raisedAt: now });
-          this.hands.sort((a, b) => a.raisedAt - b.raisedAt);
-        }
-        this.broadcast(JSON.stringify({ type: "hands_update", hands: this.hands } satisfies ServerMsg), "teacher");
-        return;
       }
 
-      // Teacher lowers a student's hand
-      if (msg.type === "lower_hand") {
-        const now = Date.now();
-        const prev = this.cooldowns.get(msg.studentId);
-        const newCount = (prev?.raiseCount ?? 0) + 1;
-        // Record dismissal — next raise will be subject to cooldown
-        this.cooldowns.set(msg.studentId, { raiseCount: newCount, loweredAt: now });
-
-        this.hands = this.hands.filter((h) => h.studentId !== msg.studentId);
-        // Tell student: hand lowered + how long until they can raise again
-        const readyAt = now + cooldownMs(newCount);
-        this.sendToStudent(msg.studentId, JSON.stringify({ type: "hand_lowered" } satisfies ServerMsg));
-        this.sendToStudent(msg.studentId, JSON.stringify({ type: "hand_cooldown", readyAt, raiseCount: newCount } satisfies ServerMsg));
-        this.broadcast(JSON.stringify({ type: "hands_update", hands: this.hands } satisfies ServerMsg), "teacher");
-        return;
+      // Accept the raise — deduplicate
+      if (!this.hands.some((h) => h.studentId === msg.studentId)) {
+        const hands = [...this.hands, { studentId: msg.studentId, name: msg.name, raisedAt: now }]
+          .sort((a, b) => a.raisedAt - b.raisedAt);
+        // Store first, so a failed write leaves memory equal to storage
+        if (!(await this.save(hands, this.cooldowns))) return;
+        this.hands = hands;
       }
-    } catch { /* ignore */ }
+      this.broadcast(JSON.stringify({ type: "hands_update", hands: this.hands } satisfies ServerMsg), "teacher");
+      return;
+    }
+
+    // Teacher lowers a student's hand
+    if (msg.type === "lower_hand") {
+      const now = Date.now();
+      const prev = this.cooldowns.get(msg.studentId);
+      const newCount = (prev?.raiseCount ?? 0) + 1;
+      const cooldowns = new Map(this.cooldowns);
+      // Record dismissal — next raise will be subject to cooldown
+      cooldowns.set(msg.studentId, { raiseCount: newCount, loweredAt: now });
+
+      const hands = this.hands.filter((h) => h.studentId !== msg.studentId);
+      if (!(await this.save(hands, cooldowns))) return;
+      this.hands = hands;
+      this.cooldowns = cooldowns;
+
+      // Tell student: hand lowered + how long until they can raise again
+      const readyAt = now + cooldownMs(newCount);
+      this.sendToStudent(msg.studentId, JSON.stringify({ type: "hand_lowered" } satisfies ServerMsg));
+      this.sendToStudent(msg.studentId, JSON.stringify({ type: "hand_cooldown", readyAt, raiseCount: newCount } satisfies ServerMsg));
+      this.broadcast(JSON.stringify({ type: "hands_update", hands: this.hands } satisfies ServerMsg), "teacher");
+      return;
+    }
   }
 
-  webSocketClose(ws: WebSocket) {
-    this.conns.delete(ws);
+  // False when the write fails: the caller then leaves memory as stored, and no
+  // socket hears about a change that was not kept.
+  private async save(hands: HandEntry[], cooldowns: Map<string, CooldownInfo>): Promise<boolean> {
+    try {
+      await this.ctx.storage.put(STATE_KEY, {
+        hands,
+        cooldowns: Object.fromEntries(cooldowns),
+      } satisfies PersistedState);
+      return true;
+    } catch (error) {
+      console.error("RoomDO could not store the hand state", error);
+      return false;
+    }
   }
 
-  webSocketError(ws: WebSocket) {
-    this.conns.delete(ws);
+  // Hibernation keeps the sockets in the runtime, not in instance fields, so the
+  // live sockets and the role stored on each one are the only source of truth.
+  private peers(): { ws: WebSocket; meta: ConnAttachment }[] {
+    return this.ctx.getWebSockets().map((ws) => ({
+      ws,
+      meta: (ws.deserializeAttachment() as ConnAttachment | null) ?? { role: "student" },
+    }));
   }
 
   private broadcast(data: string, toRole: "teacher" | "student" | null) {
-    for (const [ws, meta] of this.conns) {
+    for (const { ws, meta } of this.peers()) {
       if (toRole === null || meta.role === toRole) {
-        try { ws.send(data); } catch { this.conns.delete(ws); }
+        try { ws.send(data); } catch { /* socket already gone */ }
       }
     }
   }
 
   private sendToStudent(studentId: string, data: string) {
-    for (const [ws, meta] of this.conns) {
+    for (const { ws, meta } of this.peers()) {
       if (meta.studentId === studentId) {
-        try { ws.send(data); } catch { this.conns.delete(ws); }
+        try { ws.send(data); } catch { /* socket already gone */ }
       }
     }
   }
