@@ -87,6 +87,8 @@ export function MockStudent({ pin, onClose }: Props) {
       send({ type: "lower_hand", studentId: session.studentId });
       setHandRaised(false);
     } else {
+      // A retry replaces the previous rejection: the join error belongs to joining, which is over
+      setError("");
       send({ type: "raise_hand", studentId: session.studentId, name: "🤖 Mock Student" });
       setHandRaised(true);
     }

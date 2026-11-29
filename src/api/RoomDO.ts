@@ -56,6 +56,12 @@ interface PersistedState {
 
 const STATE_KEY = "room-state";
 
+// A peer can close between the frame arriving and the reply going out, and that
+// close is a normal race, not a room error.
+function sendTo(ws: WebSocket, data: string) {
+  try { ws.send(data); } catch { /* socket already gone */ }
+}
+
 // One room state is stored as a single value with a fixed size limit, so bound
 // every part a client can grow. Worst case stays well below the limit.
 const MAX_STUDENT_ID_LEN = 64;
@@ -68,12 +74,23 @@ function cooldownMs(raiseCount: number): number {
   return 15_000 * Math.pow(2, raiseCount - 1);
 }
 
-// Keep the most recently dismissed students; older cooldowns are the ones a
-// class no longer waits on.
-function boundCooldowns(cooldowns: Map<string, CooldownInfo>): Map<string, CooldownInfo> {
-  if (cooldowns.size <= MAX_COOLDOWNS) return cooldowns;
-  const newest = [...cooldowns].sort((a, b) => b[1].loweredAt - a[1].loweredAt);
-  return new Map(newest.slice(0, MAX_COOLDOWNS));
+function cooldownReadyAt(info: CooldownInfo): number {
+  return info.loweredAt + cooldownMs(info.raiseCount);
+}
+
+// A cooldown that ended holds nobody back, so drop it. An entry that has not
+// ended is never dropped: that would skip a wait the student still owes and
+// reset their backoff. When every kept entry is still running, a new dismissal
+// is not recorded instead of evicting one.
+function pruneEndedCooldowns(
+  cooldowns: Map<string, CooldownInfo>,
+  now: number,
+): Map<string, CooldownInfo> {
+  const running = new Map<string, CooldownInfo>();
+  for (const [studentId, info] of cooldowns) {
+    if (now < cooldownReadyAt(info)) running.set(studentId, info);
+  }
+  return running;
 }
 
 export class RoomDO extends DurableObject {
@@ -177,15 +194,14 @@ export class RoomDO extends DurableObject {
     }
 
     if (msg.type === "ping") {
-      ws.send(JSON.stringify({ type: "pong" } satisfies ServerMsg));
+      sendTo(ws, JSON.stringify({ type: "pong" } satisfies ServerMsg));
       return;
     }
 
     // A closed room keeps no queue, so a late frame must not rebuild one. The
     // sender still hears that the room ended, so its optimistic hand clears.
     if (this.closed) {
-      try { ws.send(JSON.stringify({ type: "room_closed" } satisfies ServerMsg)); }
-      catch { /* socket already gone */ }
+      sendTo(ws, JSON.stringify({ type: "room_closed" } satisfies ServerMsg));
       return;
     }
 
@@ -201,10 +217,10 @@ export class RoomDO extends DurableObject {
 
       // Check if still in cooldown from previous raise
       if (info) {
-        const readyAt = info.loweredAt + cooldownMs(info.raiseCount);
+        const readyAt = cooldownReadyAt(info);
         if (now < readyAt) {
           // Still cooling — bounce back with readyAt so client can show countdown
-          ws.send(JSON.stringify({ type: "hand_cooldown", readyAt, raiseCount: info.raiseCount } satisfies ServerMsg));
+          sendTo(ws, JSON.stringify({ type: "hand_cooldown", readyAt, raiseCount: info.raiseCount } satisfies ServerMsg));
           return;
         }
       }
@@ -239,9 +255,10 @@ export class RoomDO extends DurableObject {
       const prev = this.cooldowns.get(studentId);
       const newCount = (prev?.raiseCount ?? 0) + 1;
       // Record dismissal — next raise will be subject to cooldown
-      const cooldowns = boundCooldowns(
-        new Map(this.cooldowns).set(studentId, { raiseCount: newCount, loweredAt: now }),
-      );
+      const cooldowns = pruneEndedCooldowns(this.cooldowns, now);
+      if (cooldowns.size < MAX_COOLDOWNS || cooldowns.has(studentId)) {
+        cooldowns.set(studentId, { raiseCount: newCount, loweredAt: now });
+      }
 
       const hands = this.hands.filter((h) => h.studentId !== studentId);
       if (!(await this.save(hands, cooldowns))) {
@@ -253,10 +270,16 @@ export class RoomDO extends DurableObject {
       this.hands = hands;
       this.cooldowns = cooldowns;
 
-      // Tell student: hand lowered + how long until they can raise again
-      const readyAt = now + cooldownMs(newCount);
+      // Tell student: hand lowered + how long until they can raise again. Say
+      // nothing about a wait when the room had no room to record it.
       this.sendToStudent(studentId, JSON.stringify({ type: "hand_lowered" } satisfies ServerMsg));
-      this.sendToStudent(studentId, JSON.stringify({ type: "hand_cooldown", readyAt, raiseCount: newCount } satisfies ServerMsg));
+      const recorded = cooldowns.get(studentId);
+      if (recorded) {
+        this.sendToStudent(
+          studentId,
+          JSON.stringify({ type: "hand_cooldown", readyAt: cooldownReadyAt(recorded), raiseCount: recorded.raiseCount } satisfies ServerMsg),
+        );
+      }
       this.broadcast(JSON.stringify({ type: "hands_update", hands: this.hands } satisfies ServerMsg), "teacher");
       return;
     }
@@ -265,8 +288,7 @@ export class RoomDO extends DurableObject {
   // Tells the student their raise was not accepted, so the optimistic hand on
   // screen does not outlive the request.
   private rejectHand(ws: WebSocket, reason: "full" | "invalid" | "unavailable") {
-    try { ws.send(JSON.stringify({ type: "hand_rejected", reason } satisfies ServerMsg)); }
-    catch { /* socket already gone */ }
+    sendTo(ws, JSON.stringify({ type: "hand_rejected", reason } satisfies ServerMsg));
   }
 
   // False when the write fails: the caller then leaves memory as stored, and no
@@ -297,7 +319,7 @@ export class RoomDO extends DurableObject {
   private broadcast(data: string, toRole: "teacher" | "student" | null) {
     for (const { ws, meta } of this.peers()) {
       if (toRole === null || meta.role === toRole) {
-        try { ws.send(data); } catch { /* socket already gone */ }
+        sendTo(ws, data);
       }
     }
   }
@@ -305,7 +327,7 @@ export class RoomDO extends DurableObject {
   private sendToStudent(studentId: string, data: string) {
     for (const { ws, meta } of this.peers()) {
       if (meta.studentId === studentId) {
-        try { ws.send(data); } catch { /* socket already gone */ }
+        sendTo(ws, data);
       }
     }
   }
