@@ -26,7 +26,13 @@ export const api = {
   },
 
   async closeRoom(id: string): Promise<void> {
-    await fetch(`${BASE}/rooms/${id}`, { method: "DELETE" });
+    const r = await fetch(`${BASE}/rooms/${id}`, { method: "DELETE" });
+    // The room row is already inactive, but the live session may still hold its
+    // queue: report the failure so the teacher can close the room again.
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({ error: "Could not close the room" }));
+      throw new Error((err as { error?: string }).error ?? "Could not close the room");
+    }
   },
 
   async listRooms(): Promise<{ id: string; pin: string; lessonTitle: string; publishedAt: number; updatedAt: number }[]> {

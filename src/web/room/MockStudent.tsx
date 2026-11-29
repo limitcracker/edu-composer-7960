@@ -54,6 +54,11 @@ export function MockStudent({ pin, onClose }: Props) {
     if (msg.type === "hand_cooldown") {
       setCooldownReadyAt(msg.readyAt);
     }
+    if (msg.type === "hand_rejected") {
+      // The raise was not kept, so drop the hand the button added on send
+      setHandRaised(false);
+      setError(msg.reason === "full" ? "The hand queue is full. Try again." : "Could not raise your hand. Try again.");
+    }
   }, []);
 
   const { send } = useRoomSocket({
@@ -82,6 +87,8 @@ export function MockStudent({ pin, onClose }: Props) {
       send({ type: "lower_hand", studentId: session.studentId });
       setHandRaised(false);
     } else {
+      // A retry replaces the previous rejection: the join error belongs to joining, which is over
+      setError("");
       send({ type: "raise_hand", studentId: session.studentId, name: "🤖 Mock Student" });
       setHandRaised(true);
     }

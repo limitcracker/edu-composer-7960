@@ -102,6 +102,13 @@ export function StudentPlayer({ session, onLeave }: Props) {
       return;
     }
     if (msg.type === "hand_cooldown") { setCooldownReadyAt(msg.readyAt); return; }
+    if (msg.type === "hand_rejected") {
+      // The raise was not kept, so drop the hand the button added on send
+      setHandRaised(false);
+      setPendingHandRaise(false);
+      showBanner(msg.reason === "full" ? "The hand queue is full. Try again." : "Could not raise your hand. Try again.", "bg-amber-500");
+      return;
+    }
     if (msg.type === "lesson_updated") {
       refetchSlice(msg.lesson as Lesson);
       showBanner("✓ Lesson updated by your teacher", "bg-blue-600");

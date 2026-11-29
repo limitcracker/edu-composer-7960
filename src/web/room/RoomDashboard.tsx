@@ -27,6 +27,7 @@ export function RoomDashboard({ roomId, pin, lesson, onClose, onPushUpdate }: Pr
   const [students, setStudents] = useState<RoomStudent[]>([]);
   const [connected, setConnected] = useState(false);
   const [closing, setClosing] = useState(false);
+  const [closeError, setCloseError] = useState("");
   const [hands, setHands] = useState<HandEntry[]>([]);
   const [showMock, setShowMock] = useState(false);
   // Track last activity time per student (WS update or join) for the active indicator
@@ -114,8 +115,16 @@ export function RoomDashboard({ roomId, pin, lesson, onClose, onPushUpdate }: Pr
 
   async function handleCloseRoom() {
     setClosing(true);
-    await api.closeRoom(roomId);
-    onClose();
+    setCloseError("");
+    try {
+      await api.closeRoom(roomId);
+      onClose();
+    } catch (e) {
+      // The room is already closed for students, but the live session kept its
+      // queue: keep the dashboard open so the teacher can close it again.
+      setCloseError(e instanceof Error ? e.message : "Could not close the room");
+      setClosing(false);
+    }
   }
 
   const active = students.filter((s) => s.active);
@@ -236,7 +245,7 @@ export function RoomDashboard({ roomId, pin, lesson, onClose, onPushUpdate }: Pr
             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
             </svg>
-            Close Room
+            {closing ? "Closing…" : "Close Room"}
           </button>
           <button
             onClick={() => setShowMock((v) => !v)}
@@ -260,6 +269,9 @@ export function RoomDashboard({ roomId, pin, lesson, onClose, onPushUpdate }: Pr
             Push Update
           </button>
         </div>
+        {closeError && (
+          <div className="px-6 pb-4 -mt-1 text-xs text-red-600 bg-red-50 border-t border-red-100 py-2">{closeError}</div>
+        )}
       </div>
 
       {/* Mock student panel */}
