@@ -8,6 +8,7 @@ import { MockStudent } from "./MockStudent";
 interface Props {
   roomId: string;
   pin: string;
+  teacherToken: string;
   lesson: Lesson;
   onClose: () => void;
   onPushUpdate: () => void;
@@ -23,7 +24,7 @@ function barColor(p: number, finished: boolean) {
   return "bg-gray-300";
 }
 
-export function RoomDashboard({ roomId, pin, lesson, onClose, onPushUpdate }: Props) {
+export function RoomDashboard({ roomId, pin, teacherToken, lesson, onClose, onPushUpdate }: Props) {
   const [students, setStudents] = useState<RoomStudent[]>([]);
   const [connected, setConnected] = useState(false);
   const [closing, setClosing] = useState(false);
@@ -61,11 +62,11 @@ export function RoomDashboard({ roomId, pin, lesson, onClose, onPushUpdate }: Pr
 
   // Load immediately + poll every 5s — fast enough to catch joiners without hammering
   useEffect(() => {
-    const poll = () => api.getRoom(roomId).then(applyRoomSnapshot).catch(() => {});
+    const poll = () => api.getRoom(roomId, teacherToken).then(applyRoomSnapshot).catch(() => {});
     poll();
     const t = setInterval(poll, 5_000);
     return () => clearInterval(t);
-  }, [roomId]);
+  }, [roomId, teacherToken]);
 
   // Re-evaluate active every 15s based on lastSeenAt (30s window)
   useEffect(() => {
@@ -96,7 +97,7 @@ export function RoomDashboard({ roomId, pin, lesson, onClose, onPushUpdate }: Pr
   }, []);
 
   const { send } = useRoomSocket({
-    roomId, role: "teacher",
+    roomId, role: "teacher", token: teacherToken,
     onMessage: handleMsg,
     onOpen: () => setConnected(true),
     onClose: () => setConnected(false),
@@ -114,7 +115,12 @@ export function RoomDashboard({ roomId, pin, lesson, onClose, onPushUpdate }: Pr
 
   async function handleCloseRoom() {
     setClosing(true);
-    await api.closeRoom(roomId);
+    try {
+      await api.closeRoom(roomId, teacherToken);
+    } catch {
+      setClosing(false);
+      return;
+    }
     onClose();
   }
 

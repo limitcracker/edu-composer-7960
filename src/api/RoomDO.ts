@@ -50,6 +50,23 @@ function cooldownMs(raiseCount: number): number {
   return 15_000 * Math.pow(2, raiseCount - 1);
 }
 
+// ── Room owner credential ──────────────────────────────
+// POST /api/rooms issues a teacher token to the browser that created the room.
+// Only its hash is kept here, next to the room, so the token cannot be read back
+// from storage and the room row in D1 needs no new column.
+
+const OWNER_KEY = "ownerTokenHash";
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function hashMatches(presented: string, stored: string): boolean {
+  const encoder = new TextEncoder();
+  return crypto.subtle.timingSafeEqual(encoder.encode(presented), encoder.encode(stored));
+}
+
 export class RoomDO extends DurableObject {
   private conns = new Map<WebSocket, ConnMeta>();
   private hands: HandEntry[] = [];
@@ -98,6 +115,33 @@ export class RoomDO extends DurableObject {
       const student = await request.json<StudentInfo>();
       this.broadcast(JSON.stringify({ type: "student_update", student } satisfies ServerMsg), "teacher");
       return new Response("ok");
+    }
+
+    // ── Store the owner token hash (once, at room creation) ─────────
+    if (url.pathname === "/owner" && request.method === "POST") {
+      const body = await request.json<{ token?: string }>();
+      if (!body.token) return new Response("token required", { status: 400 });
+      if (await this.ctx.storage.get<string>(OWNER_KEY)) {
+        return new Response("owner already set", { status: 409 });
+      }
+      await this.ctx.storage.put(OWNER_KEY, await sha256Hex(body.token));
+      return new Response("ok");
+    }
+
+    // ── Report whether the room has an owner ────────────────────
+    // A room created before room tokens existed has none, so no browser can
+    // control it and it must not keep accepting students.
+    if (url.pathname === "/owner" && request.method === "GET") {
+      const configured = Boolean(await this.ctx.storage.get<string>(OWNER_KEY));
+      return Response.json({ configured });
+    }
+
+    // ── Verify a teacher token ───────────────────────────────────
+    if (url.pathname === "/owner/verify" && request.method === "POST") {
+      const body = await request.json<{ token?: string }>();
+      const stored = await this.ctx.storage.get<string>(OWNER_KEY);
+      if (!stored || !body.token) return Response.json({ ok: false });
+      return Response.json({ ok: hashMatches(await sha256Hex(body.token), stored) });
     }
 
     // ── Stats ────────────────────────────────────────────────────────────────

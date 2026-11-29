@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { drizzle } from "drizzle-orm/d1";
 import { eq } from "drizzle-orm";
@@ -15,7 +15,7 @@ type Env = {
 
 const app = new Hono<{ Bindings: Env }>().basePath("api");
 
-app.use(cors({ origin: "*", allowHeaders: ["Content-Type", "Upgrade", "Connection"] }));
+app.use(cors({ origin: "*", allowHeaders: ["Content-Type", "Authorization", "Upgrade", "Connection"] }));
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 const uid = () => crypto.randomUUID();
@@ -42,6 +42,64 @@ function sliceLesson(lesson: any, upToIndex: number): any {
 function getRoomDO(env: Env, roomId: string) {
   const id = env.ROOM_DO.idFromName(roomId);
   return env.ROOM_DO.get(id);
+}
+
+// A teacher token is the credential of the browser that created the room. It is
+// 256 random bits, returned once by POST /rooms; the room's Durable Object keeps
+// only its hash, so the shared room id cannot be used to control the room.
+function makeTeacherToken(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function bearerToken(header: string | undefined): string | null {
+  const [scheme, value] = (header ?? "").trim().split(/\s+/);
+  return scheme?.toLowerCase() === "bearer" && value ? value : null;
+}
+
+async function registerRoomOwner(env: Env, roomId: string, token: string): Promise<void> {
+  const res = await getRoomDO(env, roomId).fetch("https://do/owner", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token }),
+  });
+  if (!res.ok) throw new Error(`room owner registration failed: ${res.status}`);
+}
+
+type RoomAuth = "ok" | "denied" | "unavailable";
+
+// A lookup that fails says nothing about the token, so it must not be reported as
+// a rejection: the caller answers 503 and changes no state.
+async function checkRoomTeacher(env: Env, roomId: string, token: string | null): Promise<RoomAuth> {
+  if (!token) return "denied";
+  try {
+    const res = await getRoomDO(env, roomId).fetch("https://do/owner/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    if (!res.ok) return "unavailable";
+    return (await res.json<{ ok?: boolean }>()).ok === true ? "ok" : "denied";
+  } catch {
+    return "unavailable";
+  }
+}
+
+function authFailure(c: Context, auth: RoomAuth) {
+  return auth === "unavailable"
+    ? c.json({ error: "The room is unavailable. Try again." }, 503)
+    : c.json({ error: "Not authorised for this room" }, 403);
+}
+
+// null means the room could not be asked, which is not the same as a room with no
+// owner: only a definite false retires the room.
+async function roomHasOwner(env: Env, roomId: string): Promise<boolean | null> {
+  try {
+    const res = await getRoomDO(env, roomId).fetch("https://do/owner");
+    if (!res.ok) return null;
+    return (await res.json<{ configured?: boolean }>()).configured === true;
+  } catch {
+    return null;
+  }
 }
 
 async function broadcastLesson(env: Env, roomId: string, lesson: unknown, updatedAt: number) {
@@ -72,6 +130,12 @@ app.get("/ws/:roomId", async (c) => {
   const { roomId } = c.req.param();
   const role = c.req.query("role") ?? "student";
   const studentId = c.req.query("studentId") ?? "";
+  // A browser cannot set headers on a WebSocket, so the teacher passes the token
+  // in the query string.
+  if (role === "teacher") {
+    const auth = await checkRoomTeacher(c.env, roomId, c.req.query("token") ?? null);
+    if (auth !== "ok") return authFailure(c, auth);
+  }
   const stub = getRoomDO(c.env, roomId);
   const url = `https://do/ws?role=${role}&studentId=${encodeURIComponent(studentId)}`;
   return stub.fetch(new Request(url, { headers: c.req.raw.headers }));
@@ -88,18 +152,28 @@ app.post("/rooms", async (c) => {
     pin = makePin();
   }
   const id = uid();
+  const teacherToken = makeTeacherToken();
+  // Register the owner before the row exists: a room its teacher cannot control
+  // must not be created at all.
+  try {
+    await registerRoomOwner(c.env, id, teacherToken);
+  } catch {
+    return c.json({ error: "Could not create the room" }, 503);
+  }
   await d.insert(rooms).values({
     id, pin,
     lessonTitle: body.lesson.title ?? "Untitled Lesson",
     lessonJson: JSON.stringify(body.lesson),
     publishedAt: now(), updatedAt: now(), isActive: true,
   });
-  return c.json({ id, pin });
+  return c.json({ id, pin, teacherToken });
 });
 
 // ── TEACHER: update room (push update) ───────────────────────────────────────
 app.patch("/rooms/:id", async (c) => {
   const { id } = c.req.param();
+  const auth = await checkRoomTeacher(c.env, id, bearerToken(c.req.header("Authorization")));
+  if (auth !== "ok") return authFailure(c, auth);
   const body = await c.req.json<{ lesson: { title?: string }; resetStudents?: boolean }>();
   const d = db(c);
   const ts = now();
@@ -123,6 +197,8 @@ app.patch("/rooms/:id", async (c) => {
 // ── TEACHER: close room ────────────────────────────────────────────────────────
 app.delete("/rooms/:id", async (c) => {
   const { id } = c.req.param();
+  const auth = await checkRoomTeacher(c.env, id, bearerToken(c.req.header("Authorization")));
+  if (auth !== "ok") return authFailure(c, auth);
   await db(c).update(rooms).set({ isActive: false }).where(eq(rooms.id, id));
   try {
     const stub = getRoomDO(c.env, id);
@@ -131,18 +207,13 @@ app.delete("/rooms/:id", async (c) => {
   return c.json({ ok: true });
 });
 
-// ── TEACHER: list active rooms ────────────────────────────────────────────────
-app.get("/rooms", async (c) => {
-  const all = await db(c).select().from(rooms).all();
-  return c.json(all.filter((r) => r.isActive).map((r) => ({
-    id: r.id, pin: r.pin, lessonTitle: r.lessonTitle,
-    publishedAt: r.publishedAt, updatedAt: r.updatedAt,
-  })));
-});
-
 // ── TEACHER: room dashboard data ──────────────────────────────────────────────
 app.get("/rooms/:id", async (c) => {
   const { id } = c.req.param();
+  // The dashboard carries the pin, the lesson and every student's name and
+  // score, so it needs the same credential as the mutations.
+  const auth = await checkRoomTeacher(c.env, id, bearerToken(c.req.header("Authorization")));
+  if (auth !== "ok") return authFailure(c, auth);
   const d = db(c);
   const room = await d.select().from(rooms).where(eq(rooms.id, id)).get();
   if (!room) return c.json({ error: "not found" }, 404);
@@ -172,6 +243,12 @@ app.post("/join", async (c) => {
   const room = await d.select().from(rooms).where(eq(rooms.pin, body.pin.trim())).get();
   if (!room) return c.json({ error: "Room not found. Check your pin." }, 404);
   if (!room.isActive) return c.json({ error: "This room has been closed by your teacher." }, 403);
+  const ownerConfigured = await roomHasOwner(c.env, room.id);
+  if (ownerConfigured === null) return c.json({ error: "The room is unavailable. Try again." }, 503);
+  if (!ownerConfigured) {
+    await d.update(rooms).set({ isActive: false }).where(eq(rooms.id, room.id));
+    return c.json({ error: "This room has been closed by your teacher." }, 403);
+  }
 
   const studentId = uid();
   await d.insert(students).values({
@@ -197,6 +274,9 @@ app.post("/join", async (c) => {
     updatedAt: room.updatedAt,
   });
 });
+
+// A student id is that student's own credential: POST /join issues it to one
+// browser and no route returns it to another client, so the paths below use it.
 
 // ── STUDENT: save progress + notify teacher via WS ────────────────────────────
 app.patch("/student/:studentId/progress", async (c) => {

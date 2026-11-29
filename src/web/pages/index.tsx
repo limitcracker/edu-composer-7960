@@ -21,7 +21,13 @@ export default function Index() {
     try {
       const stored = JSON.parse(localStorage.getItem(ROOM_STORAGE_KEY) ?? "null");
       if (!stored) return;
-      api.getRoom(stored.id).then((r) => {
+      // Rooms saved before room tokens existed cannot be read back; drop them.
+      if (!stored.teacherToken) {
+        localStorage.removeItem(ROOM_STORAGE_KEY);
+        setActiveRoom(null);
+        return;
+      }
+      api.getRoom(stored.id, stored.teacherToken).then((r) => {
         if (r.isActive) setActiveRoom({ id: stored.id, pin: stored.pin, title: r.lessonTitle });
         else { localStorage.removeItem(ROOM_STORAGE_KEY); setActiveRoom(null); }
       }).catch(() => {});
