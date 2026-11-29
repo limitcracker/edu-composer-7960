@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { useRoomSocket, type StudentWsInfo, type HandEntry } from "../lib/useRoomSocket";
 import type { RoomStudent } from "../lib/roomTypes";
 import type { Lesson } from "../lib/types";
@@ -8,6 +8,7 @@ import { MockStudent } from "./MockStudent";
 interface Props {
   roomId: string;
   pin: string;
+  teacherToken: string;
   lesson: Lesson;
   onClose: () => void;
   onPushUpdate: () => void;
@@ -23,10 +24,11 @@ function barColor(p: number, finished: boolean) {
   return "bg-gray-300";
 }
 
-export function RoomDashboard({ roomId, pin, lesson, onClose, onPushUpdate }: Props) {
+export function RoomDashboard({ roomId, pin, teacherToken, lesson, onClose, onPushUpdate }: Props) {
   const [students, setStudents] = useState<RoomStudent[]>([]);
   const [connected, setConnected] = useState(false);
   const [closing, setClosing] = useState(false);
+  const [closeError, setCloseError] = useState("");
   const [hands, setHands] = useState<HandEntry[]>([]);
   const [showMock, setShowMock] = useState(false);
   // Track last activity time per student (WS update or join) for the active indicator
@@ -61,11 +63,11 @@ export function RoomDashboard({ roomId, pin, lesson, onClose, onPushUpdate }: Pr
 
   // Load immediately + poll every 5s — fast enough to catch joiners without hammering
   useEffect(() => {
-    const poll = () => api.getRoom(roomId).then(applyRoomSnapshot).catch(() => {});
+    const poll = () => api.getRoom(roomId, teacherToken).then(applyRoomSnapshot).catch(() => {});
     poll();
     const t = setInterval(poll, 5_000);
     return () => clearInterval(t);
-  }, [roomId]);
+  }, [roomId, teacherToken]);
 
   // Re-evaluate active every 15s based on lastSeenAt (30s window)
   useEffect(() => {
@@ -96,7 +98,7 @@ export function RoomDashboard({ roomId, pin, lesson, onClose, onPushUpdate }: Pr
   }, []);
 
   const { send } = useRoomSocket({
-    roomId, role: "teacher",
+    roomId, role: "teacher", token: teacherToken,
     onMessage: handleMsg,
     onOpen: () => setConnected(true),
     onClose: () => setConnected(false),
@@ -114,7 +116,20 @@ export function RoomDashboard({ roomId, pin, lesson, onClose, onPushUpdate }: Pr
 
   async function handleCloseRoom() {
     setClosing(true);
-    await api.closeRoom(roomId);
+    setCloseError("");
+    try {
+      await api.closeRoom(roomId, teacherToken);
+    } catch (err) {
+      // The room is still open, so say why the close failed and let the teacher
+      // try again instead of leaving the button doing nothing.
+      setCloseError(
+        err instanceof ApiError && err.status >= 400 && err.status < 500
+          ? "This browser is no longer authorised to close the room."
+          : "Could not close the room. Check the connection and try again."
+      );
+      setClosing(false);
+      return;
+    }
     onClose();
   }
 
@@ -225,6 +240,12 @@ export function RoomDashboard({ roomId, pin, lesson, onClose, onPushUpdate }: Pr
             </div>
           )}
         </div>
+
+        {closeError && (
+          <div className="px-6 py-3 bg-red-50 border-t border-red-200 flex-shrink-0">
+            <p className="text-sm text-red-700">{closeError}</p>
+          </div>
+        )}
 
         {/* Footer */}
         <div className="px-6 pb-5 pt-4 border-t border-gray-100 flex gap-3 flex-shrink-0">

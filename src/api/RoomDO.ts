@@ -50,6 +50,23 @@ function cooldownMs(raiseCount: number): number {
   return 15_000 * Math.pow(2, raiseCount - 1);
 }
 
+// ── Room owner credential ──────────────────────────────
+// POST /api/rooms issues a teacher token to the browser that created the room.
+// Only its hash is kept here, next to the room, so the token cannot be read back
+// from storage and the room row in D1 needs no new column.
+
+const OWNER_KEY = "ownerTokenHash";
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function hashMatches(presented: string, stored: string): boolean {
+  const encoder = new TextEncoder();
+  return crypto.subtle.timingSafeEqual(encoder.encode(presented), encoder.encode(stored));
+}
+
 export class RoomDO extends DurableObject {
   private conns = new Map<WebSocket, ConnMeta>();
   private hands: HandEntry[] = [];
@@ -100,6 +117,33 @@ export class RoomDO extends DurableObject {
       return new Response("ok");
     }
 
+    // ── Store the owner token hash (once, at room creation) ─────────
+    if (url.pathname === "/owner" && request.method === "POST") {
+      const body = await request.json<{ token?: string }>();
+      if (!body.token) return new Response("token required", { status: 400 });
+      if (await this.ctx.storage.get<string>(OWNER_KEY)) {
+        return new Response("owner already set", { status: 409 });
+      }
+      await this.ctx.storage.put(OWNER_KEY, await sha256Hex(body.token));
+      return new Response("ok");
+    }
+
+    // ── Report whether the room has an owner ────────────────────
+    // A room created before room tokens existed has none, so no browser can
+    // control it and it must not keep accepting students.
+    if (url.pathname === "/owner" && request.method === "GET") {
+      const configured = Boolean(await this.ctx.storage.get<string>(OWNER_KEY));
+      return Response.json({ configured });
+    }
+
+    // ── Verify a teacher token ───────────────────────────────────
+    if (url.pathname === "/owner/verify" && request.method === "POST") {
+      const body = await request.json<{ token?: string }>();
+      const stored = await this.ctx.storage.get<string>(OWNER_KEY);
+      if (!stored || !body.token) return Response.json({ ok: false });
+      return Response.json({ ok: hashMatches(await sha256Hex(body.token), stored) });
+    }
+
     // ── Stats ────────────────────────────────────────────────────────────────
     if (url.pathname === "/stats") {
       const teachers = [...this.conns.values()].filter((c) => c.role === "teacher").length;
@@ -113,6 +157,7 @@ export class RoomDO extends DurableObject {
   webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
     try {
       const msg = JSON.parse(typeof message === "string" ? message : "") as ClientMsg;
+      const meta = this.conns.get(ws);
 
       if (msg.type === "ping") {
         ws.send(JSON.stringify({ type: "pong" } satisfies ServerMsg));
@@ -121,6 +166,9 @@ export class RoomDO extends DurableObject {
 
       // Student raises hand
       if (msg.type === "raise_hand") {
+        // The hand belongs to the identity the socket connected with, so a
+        // student cannot raise a hand for another student.
+        if (meta?.role === "student" && meta.studentId) msg.studentId = meta.studentId;
         const now = Date.now();
         const info = this.cooldowns.get(msg.studentId);
 
@@ -144,19 +192,23 @@ export class RoomDO extends DurableObject {
         return;
       }
 
-      // Teacher lowers a student's hand
+      // Lower a hand: a student may lower only its own, a teacher may lower any.
       if (msg.type === "lower_hand") {
+        // Dismissing another student also starts their cooldown, so it is a
+        // teacher action. A student's own request is bound to its connection.
+        const targetId = meta?.role === "teacher" ? msg.studentId : meta?.studentId;
+        if (!targetId) return;
         const now = Date.now();
-        const prev = this.cooldowns.get(msg.studentId);
+        const prev = this.cooldowns.get(targetId);
         const newCount = (prev?.raiseCount ?? 0) + 1;
         // Record dismissal — next raise will be subject to cooldown
-        this.cooldowns.set(msg.studentId, { raiseCount: newCount, loweredAt: now });
+        this.cooldowns.set(targetId, { raiseCount: newCount, loweredAt: now });
 
-        this.hands = this.hands.filter((h) => h.studentId !== msg.studentId);
+        this.hands = this.hands.filter((h) => h.studentId !== targetId);
         // Tell student: hand lowered + how long until they can raise again
         const readyAt = now + cooldownMs(newCount);
-        this.sendToStudent(msg.studentId, JSON.stringify({ type: "hand_lowered" } satisfies ServerMsg));
-        this.sendToStudent(msg.studentId, JSON.stringify({ type: "hand_cooldown", readyAt, raiseCount: newCount } satisfies ServerMsg));
+        this.sendToStudent(targetId, JSON.stringify({ type: "hand_lowered" } satisfies ServerMsg));
+        this.sendToStudent(targetId, JSON.stringify({ type: "hand_cooldown", readyAt, raiseCount: newCount } satisfies ServerMsg));
         this.broadcast(JSON.stringify({ type: "hands_update", hands: this.hands } satisfies ServerMsg), "teacher");
         return;
       }

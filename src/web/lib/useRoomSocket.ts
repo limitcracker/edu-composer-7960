@@ -31,12 +31,14 @@ interface Options {
   roomId: string;
   role: "teacher" | "student";
   studentId?: string;
+  /** Teacher token issued at room creation; required for role "teacher". */
+  token?: string;
   onMessage: (msg: ServerMsg) => void;
   onOpen?: () => void;
   onClose?: () => void;
 }
 
-export function useRoomSocket({ roomId, role, studentId, onMessage, onOpen, onClose }: Options) {
+export function useRoomSocket({ roomId, role, studentId, token, onMessage, onOpen, onClose }: Options) {
   const wsRef = useRef<WebSocket | null>(null);
   const pingRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const reconnectRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -64,6 +66,7 @@ export function useRoomSocket({ roomId, role, studentId, onMessage, onOpen, onCl
     const host = window.location.host;
     const params = new URLSearchParams({ role });
     if (studentId) params.set("studentId", studentId);
+    if (token) params.set("token", token);
     const url = `${proto}//${host}/api/ws/${roomId}?${params}`;
 
     const ws = new WebSocket(url);
@@ -97,7 +100,7 @@ export function useRoomSocket({ roomId, role, studentId, onMessage, onOpen, onCl
     };
 
     ws.onerror = () => ws.close();
-  }, [roomId, role, studentId]); // callbacks excluded — accessed via refs
+  }, [roomId, role, studentId, token]); // callbacks excluded — accessed via refs
 
   useEffect(() => {
     mountedRef.current = true;

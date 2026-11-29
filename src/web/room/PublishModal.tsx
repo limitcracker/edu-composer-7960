@@ -7,11 +7,12 @@ interface Props {
   lesson: Lesson;
   existingRoomId?: string;
   existingPin?: string;
-  onPublished: (roomId: string, pin: string) => void;
+  existingRoomToken?: string;
+  onPublished: (roomId: string, pin: string, teacherToken?: string) => void;
   onClose: () => void;
 }
 
-export function PublishModal({ lesson, existingRoomId, existingPin, onPublished, onClose }: Props) {
+export function PublishModal({ lesson, existingRoomId, existingPin, existingRoomToken, onPublished, onClose }: Props) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [resetStudents, setResetStudents] = useState(false);
@@ -22,11 +23,11 @@ export function PublishModal({ lesson, existingRoomId, existingPin, onPublished,
     setError("");
     try {
       if (isUpdate && existingRoomId) {
-        await api.updateRoom(existingRoomId, lesson, resetStudents);
-        onPublished(existingRoomId, existingPin!);
+        await api.updateRoom(existingRoomId, existingRoomToken!, lesson, resetStudents);
+        onPublished(existingRoomId, existingPin!, existingRoomToken);
       } else {
-        const { id, pin } = await api.publishRoom(lesson);
-        onPublished(id, pin);
+        const { id, pin, teacherToken } = await api.publishRoom(lesson);
+        onPublished(id, pin, teacherToken);
       }
     } catch (e: any) {
       setError(e.message ?? "Something went wrong");

@@ -5,21 +5,9 @@ import { PublishModal } from "../room/PublishModal";
 import { RoomDashboard } from "../room/RoomDashboard";
 import { AISettingsModal } from "./AISettingsModal";
 import { exportLesson, openFilePicker, parseImport } from "../lib/lessonIO";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
+import { clearRoomFromStorage, discardLegacyRoom, loadRoomFromStorage, saveRoomToStorage } from "../lib/roomStorage";
 
-const ROOM_STORAGE_KEY = "ec_active_room";
-
-interface StoredRoom { id: string; pin: string; }
-
-function saveRoomToStorage(id: string, pin: string) {
-  try { localStorage.setItem(ROOM_STORAGE_KEY, JSON.stringify({ id, pin })); } catch {}
-}
-function clearRoomFromStorage() {
-  try { localStorage.removeItem(ROOM_STORAGE_KEY); } catch {}
-}
-function loadRoomFromStorage(): StoredRoom | null {
-  try { return JSON.parse(localStorage.getItem(ROOM_STORAGE_KEY) ?? "null"); } catch { return null; }
-}
 
 interface Props {
   onPreview: () => void;
@@ -28,12 +16,13 @@ interface Props {
 
 export function LessonBuilder({ onPreview, onBack }: Props) {
   const { lesson, setTitle, setFlow, importLesson } = useLessonStore();
-  const [importError, setImportError] = useState("");
+  const [notice, setNotice] = useState("");
 
   const [showPublish, setShowPublish] = useState(false);
   const [showAISettings, setShowAISettings] = useState(false);
   const [roomId, setRoomId] = useState<string | null>(null);
   const [roomPin, setRoomPin] = useState<string | null>(null);
+  const [roomToken, setRoomToken] = useState<string | null>(null);
   const [showDashboard, setShowDashboard] = useState(false);
 
   const isPublished = Boolean(roomId);
@@ -42,23 +31,44 @@ export function LessonBuilder({ onPreview, onBack }: Props) {
   useEffect(() => {
     const stored = loadRoomFromStorage();
     if (!stored) return;
+    if (!stored.teacherToken) {
+      // The home page discards such a room on mount, so this covers a builder
+      // opened without that effect having run.
+      void discardLegacyRoom(stored).then(setNotice);
+      return;
+    }
     // Verify it still exists on the server before restoring
-    api.getRoom(stored.id)
+    const token = stored.teacherToken;
+    api.getRoom(stored.id, token)
       .then((r) => {
         if (r.isActive) {
           setRoomId(stored.id);
           setRoomPin(stored.pin);
+          setRoomToken(token);
         } else {
           clearRoomFromStorage();
         }
       })
-      .catch(() => clearRoomFromStorage());
+      .catch((err) => {
+        // A failed lookup says nothing about the token, so the saved room stays
+        // and can be restored when the server answers again. Only a definite
+        // rejection or a missing room means the credential is no longer usable.
+        if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+          clearRoomFromStorage();
+          setNotice("The saved room is no longer available. Publish again to get a room you can manage.");
+        } else {
+          setNotice("Could not reach the room service. The saved room is kept and will load when the connection returns.");
+        }
+      });
   }, []);
 
-  function handlePublished(id: string, pin: string) {
+  function handlePublished(id: string, pin: string, teacherToken?: string) {
+    const token = teacherToken ?? roomToken;
+    if (!token) return;
     setRoomId(id);
     setRoomPin(pin);
-    saveRoomToStorage(id, pin);
+    setRoomToken(token);
+    saveRoomToStorage(id, pin, token);
     setShowPublish(false);
     setShowDashboard(true);
   }
@@ -67,6 +77,7 @@ export function LessonBuilder({ onPreview, onBack }: Props) {
     setShowDashboard(false);
     setRoomId(null);
     setRoomPin(null);
+    setRoomToken(null);
     clearRoomFromStorage();
   }
 
@@ -144,11 +155,11 @@ export function LessonBuilder({ onPreview, onBack }: Props) {
           {/* Import */}
           <button
             onClick={async () => {
-              setImportError("");
+              setNotice("");
               try {
                 const raw = await openFilePicker();
                 const result = parseImport(raw);
-                if (!result.ok) { setImportError(result.error); return; }
+                if (!result.ok) { setNotice(result.error); return; }
                 importLesson(result.lesson);
               } catch { /* user cancelled */ }
             }}
@@ -214,13 +225,13 @@ export function LessonBuilder({ onPreview, onBack }: Props) {
       </div>
 
       {/* ── Import error toast ── */}
-      {importError && (
+      {notice && (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 bg-red-600 text-white text-sm font-semibold px-4 py-3 rounded-xl shadow-lg">
           <svg className="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
           </svg>
-          {importError}
-          <button onClick={() => setImportError("")} className="ml-1 hover:opacity-70">✕</button>
+          {notice}
+          <button onClick={() => setNotice("")} className="ml-1 hover:opacity-70">✕</button>
         </div>
       )}
 
@@ -232,15 +243,17 @@ export function LessonBuilder({ onPreview, onBack }: Props) {
           lesson={lesson}
           existingRoomId={roomId ?? undefined}
           existingPin={roomPin ?? undefined}
+          existingRoomToken={roomToken ?? undefined}
           onPublished={handlePublished}
           onClose={() => setShowPublish(false)}
         />
       )}
 
-      {showDashboard && roomId && roomPin && (
+      {showDashboard && roomId && roomPin && roomToken && (
         <RoomDashboard
           roomId={roomId}
           pin={roomPin}
+          teacherToken={roomToken}
           lesson={lesson}
           onClose={handleCloseRoom}
           onPushUpdate={() => {

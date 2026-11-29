@@ -4,9 +4,8 @@ import { LessonPlayer } from "../player/LessonPlayer";
 import { JoinRoom } from "../room/JoinRoom";
 import { StudentPlayer } from "../room/StudentPlayer";
 import { api } from "../lib/api";
+import { clearRoomFromStorage, discardLegacyRoom, loadRoomFromStorage } from "../lib/roomStorage";
 import type { StudentSession } from "../lib/roomTypes";
-
-const ROOM_STORAGE_KEY = "ec_active_room";
 
 type View = "home" | "builder" | "preview" | "join" | "play";
 
@@ -18,14 +17,19 @@ export default function Index() {
 
   useEffect(() => {
     if (view !== "home") return;
-    try {
-      const stored = JSON.parse(localStorage.getItem(ROOM_STORAGE_KEY) ?? "null");
-      if (!stored) return;
-      api.getRoom(stored.id).then((r) => {
-        if (r.isActive) setActiveRoom({ id: stored.id, pin: stored.pin, title: r.lessonTitle });
-        else { localStorage.removeItem(ROOM_STORAGE_KEY); setActiveRoom(null); }
-      }).catch(() => {});
-    } catch {}
+    const stored = loadRoomFromStorage();
+    if (!stored) return;
+    if (!stored.teacherToken) {
+      // A room saved before teacher tokens existed has no owner, so it can
+      // never be controlled again. Close it instead of leaving it live.
+      void discardLegacyRoom(stored);
+      setActiveRoom(null);
+      return;
+    }
+    api.getRoom(stored.id, stored.teacherToken).then((r) => {
+      if (r.isActive) setActiveRoom({ id: stored.id, pin: stored.pin, title: r.lessonTitle });
+      else { clearRoomFromStorage(); setActiveRoom(null); }
+    }).catch(() => {});
   }, [view]);
 
   if (view === "preview") {
