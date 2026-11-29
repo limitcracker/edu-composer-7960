@@ -124,10 +124,19 @@ app.patch("/rooms/:id", async (c) => {
 app.delete("/rooms/:id", async (c) => {
   const { id } = c.req.param();
   await db(c).update(rooms).set({ isActive: false }).where(eq(rooms.id, id));
+  let closeError: string | null = null;
   try {
     const stub = getRoomDO(c.env, id);
-    await stub.fetch("https://do/close", { method: "POST" });
-  } catch { /* ignore */ }
+    const res = await stub.fetch("https://do/close", { method: "POST" });
+    // A failed clear leaves the session stored, so a later wake would accept
+    // hand raises again: the teacher must hear it and close the room again.
+    if (!res.ok) closeError = await res.text();
+  } catch (e) {
+    closeError = e instanceof Error ? e.message : "The live session could not be reached";
+  }
+  if (closeError) {
+    return c.json({ ok: false, error: `The room is closed, but its live session state was not cleared: ${closeError} Close the room again to retry.` }, 502);
+  }
   return c.json({ ok: true });
 });
 

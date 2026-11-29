@@ -7,7 +7,7 @@ export type ServerMsg =
   | { type: "welcome"; role: "teacher" | "student" }
   | { type: "hands_update"; hands: HandEntry[] }
   | { type: "hand_lowered" }
-  | { type: "hand_rejected"; reason: "full" | "invalid" }
+  | { type: "hand_rejected"; reason: "full" | "invalid" | "unavailable" }
   | { type: "hand_cooldown"; readyAt: number; raiseCount: number }
   | { type: "pong" };
 

@@ -9,7 +9,7 @@ export type ServerMsg =
   | { type: "welcome"; role: "teacher" | "student" }
   | { type: "hands_update"; hands: HandEntry[] }
   | { type: "hand_lowered" }
-  | { type: "hand_rejected"; reason: "full" | "invalid" } // this raise was not accepted
+  | { type: "hand_rejected"; reason: "full" | "invalid" | "unavailable" } // this raise was not accepted. "unavailable": the room could not store it
   | { type: "hand_cooldown"; readyAt: number; raiseCount: number } // student must wait
   | { type: "pong" };
 
@@ -220,7 +220,8 @@ export class RoomDO extends DurableObject {
           .sort((a, b) => a.raisedAt - b.raisedAt);
         // Store first, so a failed write leaves memory equal to storage
         if (!(await this.save(hands, this.cooldowns))) {
-          this.rejectHand(ws, "full");
+          // Not a capacity problem: the queue has room, the write failed
+          this.rejectHand(ws, "unavailable");
           return;
         }
         this.hands = hands;
@@ -263,7 +264,7 @@ export class RoomDO extends DurableObject {
 
   // Tells the student their raise was not accepted, so the optimistic hand on
   // screen does not outlive the request.
-  private rejectHand(ws: WebSocket, reason: "full" | "invalid") {
+  private rejectHand(ws: WebSocket, reason: "full" | "invalid" | "unavailable") {
     try { ws.send(JSON.stringify({ type: "hand_rejected", reason } satisfies ServerMsg)); }
     catch { /* socket already gone */ }
   }
