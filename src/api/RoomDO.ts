@@ -259,8 +259,11 @@ export class RoomDO extends DurableObject {
       const now = Date.now();
       const prev = this.cooldowns.get(studentId);
       const newCount = (prev?.raiseCount ?? 0) + 1;
-      // Record dismissal — next raise will be subject to cooldown
-      const cooldowns = makeRoomForCooldown(this.cooldowns, now);
+      // Record dismissal — next raise will be subject to cooldown. Overwriting an
+      // entry the student already has needs no room, so no other history is lost.
+      const cooldowns = this.cooldowns.has(studentId)
+        ? new Map(this.cooldowns)
+        : makeRoomForCooldown(this.cooldowns, now);
       if (cooldowns.size < MAX_COOLDOWNS || cooldowns.has(studentId)) {
         cooldowns.set(studentId, { raiseCount: newCount, loweredAt: now });
       }
