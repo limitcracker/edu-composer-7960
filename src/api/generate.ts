@@ -106,7 +106,7 @@ type ByokParams = {
 };
 
 function buildModel(byok: ByokParams | undefined, defaultBaseURL: string, defaultApiKey: string) {
-  if (!byok) {
+  if (!byok?.apiKey) {
     // server default — OpenAI-compat gateway
     const openai = createOpenAI({ baseURL: defaultBaseURL, apiKey: defaultApiKey });
     return openai.chat("gpt-4o-mini");
@@ -125,7 +125,7 @@ function buildModel(byok: ByokParams | undefined, defaultBaseURL: string, defaul
     default: {
       const openai = createOpenAI({
         baseURL: byok.baseURL || defaultBaseURL,
-        apiKey: byok.apiKey || defaultApiKey,
+        apiKey: byok.apiKey,
       });
       return openai.chat(byok.model);
     }
