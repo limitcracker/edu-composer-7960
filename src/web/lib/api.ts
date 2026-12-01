@@ -74,13 +74,15 @@ export const api = {
       .catch(() => { /* fire and forget */ });
   },
 
-  async fetchActivities(studentId: string, from: number): Promise<{
+  async fetchActivities(studentId: string, from: number, to?: number): Promise<{
     activities: unknown[];
     from: number;
     totalCount: number;
     updatedAt: number;
   }> {
-    const r = await fetch(`${BASE}/student/${studentId}/activities?from=${from}`);
+    const query = new URLSearchParams({ from: String(from) });
+    if (to !== undefined) query.set("to", String(to));
+    const r = await fetch(`${BASE}/student/${studentId}/activities?${query}`);
     if (!r.ok) throw new Error(await r.text());
     return r.json();
   },

@@ -236,12 +236,16 @@ app.post("/student/:studentId/heartbeat", async (c) => {
   return c.json({ ok: true });
 });
 
-// ── STUDENT: fetch next activity slice ────────────────────────────────────────
-// Called when student reaches a block within LOOKAHEAD of the loaded boundary.
-// Returns only the newly unlocked activities (delta), not the full list.
+// ── STUDENT: fetch an activities window ───────────────────────────────────────
+// `from` is the absolute index the window starts at: the lazy loader asks for the
+// delta at loadedCount. `to` is the exclusive end; a refresh after a teacher push
+// asks for the exposed prefix from 0 up to currentIndex + LOOKAHEAD, because the
+// client indexes the list by absolute position.
 app.get("/student/:studentId/activities", async (c) => {
   const { studentId } = c.req.param();
-  const from = parseInt(c.req.query("from") ?? "0", 10);
+  const from = Math.max(0, parseInt(c.req.query("from") ?? "0", 10) || 0);
+  const requestedTo = parseInt(c.req.query("to") ?? "", 10);
+  const to = Number.isFinite(requestedTo) ? requestedTo : from + LOOKAHEAD;
   const d = db(c);
   const student = await d.select().from(students).where(eq(students.id, studentId)).get();
   if (!student) return c.json({ error: "not found" }, 404);
@@ -250,8 +254,8 @@ app.get("/student/:studentId/activities", async (c) => {
 
   const fullLesson = JSON.parse(room.lessonJson);
   const activities: unknown[] = fullLesson.activities ?? [];
-  const upTo = Math.min(from + LOOKAHEAD, activities.length);
-  const newSlice = activities.slice(from, upTo); // only the delta
+  const upTo = Math.max(from, Math.min(to, activities.length));
+  const newSlice = activities.slice(from, upTo);
 
   return c.json({
     activities: newSlice,
