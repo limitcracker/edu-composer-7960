@@ -30,6 +30,9 @@ export function StudentPlayer({ session, onLeave }: Props) {
   const [cooldownReadyAt, setCooldownReadyAt] = useState<number | null>(null);
   const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fetchingRef = useRef(false);
+  // Revision of the lesson the loaded list belongs to; a response from another
+  // revision carries activities the teacher already replaced.
+  const revisionRef = useRef<number | undefined>(session.updatedAt);
   const isOfflineRef = useRef(false);
   const hasConnectedRef = useRef(false);
 
@@ -51,6 +54,29 @@ export function StudentPlayer({ session, onLeave }: Props) {
       });
   }, [currentIndex, scores, finished, session.studentId]);
 
+  // Element k of activities is lesson block k; the array is indexed by absolute
+  // position, never relative to the loaded window.
+  const reloadPrefix = useCallback((incomingLesson: Lesson | null, announcedAt?: number) => {
+    // Reads can resolve out of order when pushes overlap: an older revision
+    // must not replace a newer one.
+    api.fetchActivities(session.studentId, 0, currentIndex + LOOKAHEAD)
+      .then((data) => {
+        if (revisionRef.current !== undefined && data.updatedAt < revisionRef.current) return;
+        revisionRef.current = data.updatedAt;
+        setLesson((prev) => ({
+          ...(incomingLesson ?? prev),
+          activities: data.activities as LessonBlock[],
+          _totalCount: data.totalCount,
+        }));
+        setUpdatedAt(data.updatedAt);
+      })
+      .catch(() => {
+        if (!incomingLesson) return;
+        if (announcedAt !== undefined && revisionRef.current !== undefined && announcedAt < revisionRef.current) return;
+        setLesson(incomingLesson);
+      });
+  }, [currentIndex, session.studentId]);
+
   // Lazy-load more activities as student approaches the loaded boundary
   useEffect(() => {
     if (fetchingRef.current) return;
@@ -61,32 +87,27 @@ export function StudentPlayer({ session, onLeave }: Props) {
     api.fetchActivities(session.studentId, loadedCount)
       .then((data) => {
         if (data.activities.length === 0) return;
-        setLesson((prev) => ({
-          ...prev,
-          activities: [...prev.activities, ...(data.activities as LessonBlock[])],
-          _totalCount: data.totalCount,
-        }));
+        // The revision is read at resolution: a refresh may have replaced the
+        // list while this delta was in flight, so the delta can belong to a
+        // revision the teacher already replaced.
+        if (revisionRef.current !== undefined && data.updatedAt !== revisionRef.current) {
+          reloadPrefix(null);
+          return;
+        }
+        revisionRef.current = data.updatedAt;
+        setLesson((prev) => {
+          if (data.from !== prev.activities.length) return prev;
+          return {
+            ...prev,
+            activities: [...prev.activities, ...(data.activities as LessonBlock[])],
+            _totalCount: data.totalCount,
+          };
+        });
         setUpdatedAt(data.updatedAt);
       })
       .catch(() => {})
       .finally(() => { fetchingRef.current = false; });
-  }, [currentIndex, loadedCount, totalCount, session.studentId]);
-
-  const refetchSlice = useCallback((incomingLesson: Lesson) => {
-    if (fetchingRef.current) return;
-    fetchingRef.current = true;
-    api.fetchActivities(session.studentId, currentIndex)
-      .then((data) => {
-        setLesson({
-          ...incomingLesson,
-          activities: data.activities as LessonBlock[],
-          _totalCount: data.totalCount,
-        });
-        setUpdatedAt(data.updatedAt);
-      })
-      .catch(() => { setLesson(incomingLesson); })
-      .finally(() => { fetchingRef.current = false; });
-  }, [currentIndex, session.studentId]);
+  }, [currentIndex, loadedCount, totalCount, session.studentId, reloadPrefix]);
 
   function showBanner(text: string, color: string) {
     if (bannerTimer.current) clearTimeout(bannerTimer.current);
@@ -103,10 +124,10 @@ export function StudentPlayer({ session, onLeave }: Props) {
     }
     if (msg.type === "hand_cooldown") { setCooldownReadyAt(msg.readyAt); return; }
     if (msg.type === "lesson_updated") {
-      refetchSlice(msg.lesson as Lesson);
+      reloadPrefix(msg.lesson as Lesson, msg.updatedAt);
       showBanner("✓ Lesson updated by your teacher", "bg-blue-600");
     }
-  }, [refetchSlice]);
+  }, [reloadPrefix]);
 
   const { send, connected: wsConnected } = useRoomSocket({
     roomId: session.roomId,
