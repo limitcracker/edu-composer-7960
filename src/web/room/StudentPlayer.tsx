@@ -54,13 +54,14 @@ export function StudentPlayer({ session, onLeave }: Props) {
       });
   }, [currentIndex, scores, finished, session.studentId]);
 
-  // Re-read the activities the student may see, index 0 up to the current
-  // position plus LOOKAHEAD, and replace the loaded list with them. The list is
-  // indexed by absolute position, so a delta starting at currentIndex would
-  // render absolute block 2 x currentIndex.
-  const reloadPrefix = useCallback((incomingLesson: Lesson | null) => {
+  // Element k of activities is lesson block k; the array is indexed by absolute
+  // position, never relative to the loaded window.
+  const reloadPrefix = useCallback((incomingLesson: Lesson | null, announcedAt?: number) => {
+    // Reads can resolve out of order when pushes overlap: an older revision
+    // must not replace a newer one.
     api.fetchActivities(session.studentId, 0, currentIndex + LOOKAHEAD)
       .then((data) => {
+        if (revisionRef.current !== undefined && data.updatedAt < revisionRef.current) return;
         revisionRef.current = data.updatedAt;
         setLesson((prev) => ({
           ...(incomingLesson ?? prev),
@@ -70,7 +71,9 @@ export function StudentPlayer({ session, onLeave }: Props) {
         setUpdatedAt(data.updatedAt);
       })
       .catch(() => {
-        if (incomingLesson) setLesson(incomingLesson);
+        if (!incomingLesson) return;
+        if (announcedAt !== undefined && revisionRef.current !== undefined && announcedAt < revisionRef.current) return;
+        setLesson(incomingLesson);
       });
   }, [currentIndex, session.studentId]);
 
@@ -121,7 +124,7 @@ export function StudentPlayer({ session, onLeave }: Props) {
     }
     if (msg.type === "hand_cooldown") { setCooldownReadyAt(msg.readyAt); return; }
     if (msg.type === "lesson_updated") {
-      reloadPrefix(msg.lesson as Lesson);
+      reloadPrefix(msg.lesson as Lesson, msg.updatedAt);
       showBanner("✓ Lesson updated by your teacher", "bg-blue-600");
     }
   }, [reloadPrefix]);
